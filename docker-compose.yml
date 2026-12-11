@@ -1,4 +1,4 @@
-name: jusnity-lab-d125-main
+name: jusnity-lab-d125-solution
 
 services:
   db:
@@ -9,6 +9,8 @@ services:
       POSTGRES_PASSWORD: demo_pg_root_pass_change_me
     volumes:
       - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    networks:
+      - backend
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d lab_member_hub"]
       interval: 2s
@@ -19,11 +21,16 @@ services:
     build: ./app
     environment:
       DATABASE_URL: postgresql://lab_app:lab_app_demo_pass@db:5432/lab_member_hub
+      LAB_PURGE_INTERVAL_SECONDS: "5"
     depends_on:
       db:
         condition: service_healthy
+    networks:
+      - edge
+      - integration
+      - backend
 
-  # 正規の連携先（店舗・アプリ側のシステム）を模したコンテナ。API を内部の名前 api:8000 で呼ぶ。
+  # 正規の連携先（店舗・アプリ側のシステム）を模したコンテナ。内部の integration ネットワークだけにつなぐ。
   partner:
     image: python:3.12-slim
     init: true
@@ -35,6 +42,8 @@ services:
       - ./partner:/opt/partner:ro
     depends_on:
       - api
+    networks:
+      - integration
 
   gateway:
     image: nginx:1.27-alpine
@@ -44,3 +53,12 @@ services:
       - api
     ports:
       - "127.0.0.1:${LAB_PORT:-23140}:8080"
+    networks:
+      - edge
+
+networks:
+  edge:
+  integration:
+    internal: true
+  backend:
+    internal: true

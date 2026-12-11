@@ -13,7 +13,8 @@ CREATE TABLE lab_members (
     email           text,
     status          text NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'withdrawn')),
     registered_at   timestamptz NOT NULL DEFAULT now(),
-    withdrawn_at    timestamptz
+    withdrawn_at    timestamptz,
+    pii_erased_at   timestamptz  -- 退会後に連絡先などを消した時刻（層4）
 );
 
 -- 取引情報（注文者の氏名・住所は法令上の保存対象という教材上の想定）
@@ -39,6 +40,19 @@ CREATE TABLE api_client_keys (
     revoked_at      timestamptz,
     allowed_client  text  -- このキーを使ってよい連携先（Compose のサービス名）
 );
+
+-- 層3：キーの利用記録（取得件数の上限の計算と、あとからの調査に使う）。キーの値・個人情報は入れない。
+CREATE TABLE lab_client_access_log (
+    log_id          bigserial PRIMARY KEY,
+    logged_at       timestamptz NOT NULL DEFAULT now(),
+    key_id          integer REFERENCES api_client_keys (key_id),
+    source_ip       text NOT NULL,
+    endpoint        text NOT NULL,
+    target_ref      text NOT NULL,
+    decision        text NOT NULL CHECK (decision IN ('allowed', 'not_found', 'denied_invalid_key', 'denied_environment', 'denied_bad_request', 'denied_rate_limited')),
+    returned_count  integer NOT NULL CHECK (returned_count >= 0)
+);
+CREATE INDEX lab_client_access_log_key_time ON lab_client_access_log (key_id, logged_at);
 
 INSERT INTO lab_members (member_no, full_name, full_name_kana, postal_address, phone, birth_date, gender, email, status, withdrawn_at) VALUES
     ('M-0001', '山田 太郎', 'ヤマダ タロウ', '東京都サンプル区1-1-1', '090-0000-0011', '1985-04-01', 'male',   'taro.yamada@example.invalid',    'active', NULL),
@@ -86,3 +100,6 @@ GRANT USAGE ON SCHEMA public TO lab_app;
 GRANT SELECT, UPDATE ON lab_members TO lab_app;
 GRANT SELECT ON lab_orders TO lab_app;
 GRANT SELECT ON api_client_keys TO lab_app;
+-- 利用記録はアプリから追記と集計だけ（更新・削除はできない）
+GRANT SELECT, INSERT ON lab_client_access_log TO lab_app;
+GRANT USAGE ON SEQUENCE lab_client_access_log_log_id_seq TO lab_app;
