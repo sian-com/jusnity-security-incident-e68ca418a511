@@ -34,8 +34,10 @@ services:
   partner:
     image: python:3.12-slim
     init: true
+    user: "65534:65534"
     command: ["python3", "/opt/partner/client.py", "idle"]
     environment:
+      PYTHONDONTWRITEBYTECODE: "1"
       LAB_API_BASE: http://api:8000
       LAB_PARTNER_CLIENT_KEY: lab_key_partner_v2
     volumes:

@@ -26,10 +26,11 @@ VARIANT = "hardened-solution"
 DATABASE_URL = os.environ["DATABASE_URL"]
 KEY_HEADER = "X-Lab-Client-Key"
 
-# 層3：取得量の上限
+# 層3：取得量と退会要求の上限
 PAGE_LIMIT_MAX = 20
 QUOTA_RECORDS = 100
 QUOTA_WINDOW_SECONDS = 600
+WITHDRAW_QUOTA_REQUESTS = 10
 
 # 層4：返すのは現役の会員だけ。退会者は連絡先などを消す（lab_orders の取引情報は保存対象として残す）
 ACTIVE_FILTER = "m.status = 'active'"
@@ -149,6 +150,25 @@ def authorize(conn, request: Request, endpoint: str, target_ref: str) -> dict:
     return {"key_id": row["key_id"], "source_ip": source_ip}
 
 
+def ensure_quota_available(conn, client: dict, endpoint: str, target_ref: str) -> None:
+    """DB クエリ実行前に残クォータを確認し、超過済みなら存在有無を漏らさず 429 を返す。"""
+    with conn.transaction():
+        conn.execute("SELECT pg_advisory_xact_lock(%s::bigint)", (client["key_id"],))
+        used = conn.execute(
+            "SELECT COALESCE(sum(returned_count), 0)::int AS used FROM lab_client_access_log "
+            "WHERE key_id = %s AND decision = 'allowed' "
+            "AND logged_at > now() - make_interval(secs => %s::double precision)",
+            (client["key_id"], QUOTA_WINDOW_SECONDS),
+        ).fetchone()["used"]
+        if used >= QUOTA_RECORDS:
+            log_access(conn, client["key_id"], client["source_ip"], endpoint, target_ref, "denied_rate_limited", 0)
+            denied = True
+        else:
+            denied = False
+    if denied:
+        raise ApiDenied(429, "rate_limited", {"Retry-After": str(QUOTA_WINDOW_SECONDS)})
+
+
 def charge_quota(conn, client: dict, endpoint: str, target_ref: str, count: int) -> None:
     with conn.transaction():
         conn.execute("SELECT pg_advisory_xact_lock(%s::bigint)", (client["key_id"],))
@@ -221,6 +241,7 @@ def list_members(request: Request, limit: str = "20", offset: str = "0"):
         if off is None or off < 0:
             log_access(conn, client["key_id"], client["source_ip"], "member_list", target, "denied_bad_request", 0)
             raise ApiDenied(422, "offset_out_of_range")
+        ensure_quota_available(conn, client, "member_list", target)
         rows = conn.execute(
             MEMBER_SELECT + f" WHERE {ACTIVE_FILTER} ORDER BY m.member_no LIMIT %s OFFSET %s", (lim, off)
         ).fetchall()
@@ -234,6 +255,7 @@ def get_member(member_no: str, request: Request):
     target = member_ref(member_no)
     with db() as conn:
         client = authorize(conn, request, "member_get", target)
+        ensure_quota_available(conn, client, "member_get", target)
         row = conn.execute(MEMBER_SELECT + f" WHERE {ACTIVE_FILTER} AND m.member_no = %s", (member_no,)).fetchone()
         if row is None:
             log_access(conn, client["key_id"], client["source_ip"], "member_get", target, "not_found", 0)
@@ -248,13 +270,31 @@ def withdraw_member(member_no: str, request: Request):
     target = member_ref(member_no)
     with db() as conn:
         client = authorize(conn, request, "member_withdraw", target)
-        row = conn.execute(
-            f"UPDATE lab_members SET status = 'withdrawn', withdrawn_at = now(), {ERASE_PII_SET} "
-            "WHERE member_no = %s AND status = 'active' RETURNING member_no",
-            (member_no,),
-        ).fetchone()
+        with conn.transaction():
+            conn.execute("SELECT pg_advisory_xact_lock(%s::bigint)", (client["key_id"],))
+            used = conn.execute(
+                "SELECT count(*)::int AS used FROM lab_client_access_log "
+                "WHERE key_id = %s AND endpoint = 'member_withdraw' AND decision IN ('allowed', 'not_found') "
+                "AND logged_at > now() - make_interval(secs => %s::double precision)",
+                (client["key_id"], QUOTA_WINDOW_SECONDS),
+            ).fetchone()["used"]
+            if used >= WITHDRAW_QUOTA_REQUESTS:
+                log_access(conn, client["key_id"], client["source_ip"], "member_withdraw", target, "denied_rate_limited", 0)
+                denied = True
+                row = None
+            else:
+                denied = False
+                row = conn.execute(
+                    f"UPDATE lab_members SET status = 'withdrawn', withdrawn_at = now(), {ERASE_PII_SET} "
+                    "WHERE member_no = %s AND status = 'active' RETURNING member_no",
+                    (member_no,),
+                ).fetchone()
+                if row is None:
+                    log_access(conn, client["key_id"], client["source_ip"], "member_withdraw", target, "not_found", 0)
+                else:
+                    log_access(conn, client["key_id"], client["source_ip"], "member_withdraw", target, "allowed", 0)
+        if denied:
+            raise ApiDenied(429, "rate_limited", {"Retry-After": str(QUOTA_WINDOW_SECONDS)})
         if row is None:
-            log_access(conn, client["key_id"], client["source_ip"], "member_withdraw", target, "not_found", 0)
             raise ApiDenied(404, "member_not_found")
-        log_access(conn, client["key_id"], client["source_ip"], "member_withdraw", target, "allowed", 0)
     return {"member_no": row["member_no"], "status": "withdrawn"}

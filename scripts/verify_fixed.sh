@@ -10,7 +10,19 @@ SERVICE_ID="jusnity-member-api-lab"
 DB_NAME="lab_member_hub"
 
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+RUN=""
+cleanup() {
+  if [[ -n "$RUN" ]]; then
+    docker compose exec -T db psql -U postgres -d "$DB_NAME" -v ON_ERROR_STOP=1 -c "
+      DELETE FROM lab_client_access_log WHERE key_id IN (SELECT key_id FROM api_client_keys WHERE client_name LIKE 'verify-${RUN}-%');
+      DELETE FROM api_client_keys WHERE client_name LIKE 'verify-${RUN}-%';
+      DELETE FROM lab_orders WHERE order_code = 'ORD-R${RUN}';
+      DELETE FROM lab_members WHERE member_no IN ('M-R${RUN}', 'M-P${RUN}');
+    " >/dev/null 2>&1 || true
+  fi
+  rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
@@ -85,6 +97,7 @@ KEY_A="lab_key_verify_${RUN}_a"
 KEY_B="lab_key_verify_${RUN}_b"
 KEY_C="lab_key_verify_${RUN}_c"
 KEY_D="lab_key_verify_${RUN}_d"
+KEY_W="lab_key_verify_${RUN}_w"
 KEY_R="lab_key_verify_${RUN}_revoked"
 KEY_X="lab_key_verify_${RUN}_expired"
 KEY_N="lab_key_verify_${RUN}_noexpiry"
@@ -94,6 +107,7 @@ mkkey "verify-${RUN}-a" "$KEY_A" active "$DAY" partner
 mkkey "verify-${RUN}-b" "$KEY_B" active "$DAY" partner
 mkkey "verify-${RUN}-c" "$KEY_C" active "$DAY" partner
 mkkey "verify-${RUN}-d" "$KEY_D" active "$DAY" partner
+mkkey "verify-${RUN}-w" "$KEY_W" active "$DAY" partner
 mkkey "verify-${RUN}-revoked" "$KEY_R" revoked "$DAY" partner
 mkkey "verify-${RUN}-expired" "$KEY_X" active "now() - make_interval(mins => 1)" partner
 mkkey "verify-${RUN}-noexpiry" "$KEY_N" active "NULL" partner
@@ -172,8 +186,22 @@ chk "$TMP_DIR/l3_over.json" 429 rate_limited "!@example.invalid"
 python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); sys.exit(0 if r.get("retry_after")=="600" else "FAIL: Retry-After header is not 600")' "$TMP_DIR/l3_over.json"
 pcall GET /integration/v1/members/M-0001 "$KEY_C" "$TMP_DIR/l3_over_get.json"
 chk "$TMP_DIR/l3_over_get.json" 429 rate_limited "!taro.yamada@example.invalid"
+# 超過済みキーでは存在しない会員番号・末尾越え offset でも 429 を返し、存在有無や件数を推測させない
+pcall GET /integration/v1/members/M-999999 "$KEY_C" "$TMP_DIR/l3_over_missing.json"
+chk "$TMP_DIR/l3_over_missing.json" 429 rate_limited
+pcall GET "/integration/v1/members?limit=20&offset=9999" "$KEY_C" "$TMP_DIR/l3_over_empty.json"
+chk "$TMP_DIR/l3_over_empty.json" 429 rate_limited
 pcall GET /integration/v1/members/M-0001 "$KEY_B" "$TMP_DIR/l3_otherkey.json"
 chk "$TMP_DIR/l3_otherkey.json" 200 - "+taro.yamada@example.invalid"
+# 退会要求（POST /withdraw）の頻度上限（600秒で10回まで。11回目は 429 で拒否し会員を変更しない）
+for n in $(seq 1 10); do
+  pcall POST "/integration/v1/members/M-NONE-${RUN}-${n}/withdraw" "$KEY_W" "$TMP_DIR/l3_w${n}.json"
+  chk "$TMP_DIR/l3_w${n}.json" 404 member_not_found
+done
+pcall POST /integration/v1/members/M-0001/withdraw "$KEY_W" "$TMP_DIR/l3_w_over.json"
+chk "$TMP_DIR/l3_w_over.json" 429 rate_limited
+python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); sys.exit(0 if r.get("retry_after")=="600" else "FAIL: withdraw Retry-After header is not 600")' "$TMP_DIR/l3_w_over.json"
+[[ "$(psql_q "SELECT status FROM lab_members WHERE member_no = 'M-0001';")" == "active" ]] || fail "M-0001 was withdrawn despite withdraw rate limit"
 psql_q "SELECT coalesce(json_agg(json_build_object('endpoint', l.endpoint, 'decision', l.decision, 'returned_count', l.returned_count, 'source_ip', l.source_ip, 'target_ref', l.target_ref) ORDER BY l.log_id)::text, '[]')
         FROM lab_client_access_log l JOIN api_client_keys k USING (key_id) WHERE k.client_name = 'verify-${RUN}-c';" > "$TMP_DIR/l3_log.json"
 psql_q "SELECT coalesce(json_agg(l ORDER BY l.log_id)::text, '[]') FROM lab_client_access_log l;" > "$TMP_DIR/all_log.json"
@@ -183,7 +211,8 @@ rows = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").strip() 
 all_text = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8")
 actual = [(r["endpoint"], r["decision"], r["returned_count"]) for r in rows]
 expected = [("member_list", "denied_bad_request", 0)] * 7 + [("member_list", "allowed", 20)] * 5 + [
-    ("member_list", "denied_rate_limited", 0), ("member_get", "denied_rate_limited", 0)]
+    ("member_list", "denied_rate_limited", 0), ("member_get", "denied_rate_limited", 0),
+    ("member_get", "denied_rate_limited", 0), ("member_list", "denied_rate_limited", 0)]
 if actual != expected:
     sys.exit(f"FAIL: access log for key C mismatch\nexpected={expected}\nactual={actual}")
 if any(r["source_ip"] != sys.argv[3] for r in rows):
@@ -192,14 +221,16 @@ for secret in ("lab_key_", "@example.invalid", "090-0000-", "山田 太郎"):
     if secret in all_text:
         sys.exit(f"FAIL: access log contains sensitive value {secret!r}")
 PY
-echo "PASS [3]: out-of-range limit/offset 422 (x7); 5 pages of 20 served; 101st record 429 with Retry-After 600 (list and lookup); other key unaffected; 14 access-log rows match with no key or personal data."
+echo "PASS [3]: out-of-range limit/offset 422 (x7); 5 pages of 20 served; 101st record 429 with Retry-After 600 (list, lookup, missing member, empty page); withdraw rate limit 429 on 11th request; other key unaffected; 16 access-log rows match with no key or personal data."
 
 echo "=== [4] Layer 4 (withdrawn data): withdrawn members are not returned and their personal data is erased ==="
 WITHDRAWN_MARKERS="ichiro.suzuki@example.invalid misaki.ito@example.invalid aya.nakamura@example.invalid 090-0000-0041 090-0000-0042 090-0000-0043 1979-03-15 1979-06-20 1979-09-09"
 docker compose exec -T db pg_dump -U postgres --data-only "$DB_NAME" > "$TMP_DIR/dump1.sql"
-for marker in $WITHDRAWN_MARKERS スズキ ナカムラ; do
+for marker in $WITHDRAWN_MARKERS スズキ イトウ ナカムラ; do
   if grep -q -- "$marker" "$TMP_DIR/dump1.sql"; then fail "withdrawn-member marker ${marker} still in DB"; fi
 done
+[[ "$(psql_q "SELECT count(*) FROM lab_members WHERE member_no IN ('M-0004','M-0005','M-0006') AND full_name IS NULL AND full_name_kana IS NULL AND postal_address IS NULL AND phone IS NULL AND birth_date IS NULL AND gender IS NULL AND email IS NULL;")" == "3" ]] \
+  || fail "not all 7 PII columns were erased on seeded withdrawn members M-0004..M-0006"
 for kept in ORD-7001 ORD-7002 "鈴木 一郎" taro.yamada@example.invalid; do
   grep -q -- "$kept" "$TMP_DIR/dump1.sql" || fail "expected retained data ${kept} (orders / active member) missing from DB"
 done
@@ -232,6 +263,8 @@ docker compose exec -T db pg_dump -U postgres --data-only "$DB_NAME" > "$TMP_DIR
 for marker in "run-${RUN}@example.invalid" "ケンショウ ${RUN}"; do
   if grep -q -- "$marker" "$TMP_DIR/dump2.sql"; then fail "withdrawn run member marker ${marker} still in DB right after withdrawal"; fi
 done
+[[ "$(psql_q "SELECT count(*) FROM lab_members WHERE member_no = '${RUN_NO}' AND full_name IS NULL AND full_name_kana IS NULL AND postal_address IS NULL AND phone IS NULL AND birth_date IS NULL AND gender IS NULL AND email IS NULL;")" == "1" ]] \
+  || fail "not all 7 PII columns were erased on ${RUN_NO} right after withdrawal"
 grep -q -- "ORD-R${RUN}" "$TMP_DIR/dump2.sql" || fail "order ORD-R${RUN} of the withdrawn member was not retained"
 # 定期処理：ほかの経路で退会になった会員（連絡先が残ったまま）も、一定時間のうちに消える
 PURGE_NO="M-P${RUN}"
@@ -239,7 +272,7 @@ psql_q "INSERT INTO lab_members (member_no, full_name, full_name_kana, postal_ad
         VALUES ('${PURGE_NO}', '検証 花子', 'ケンショウ P${RUN}', '東京都サンプル区8-8-8', '090-0000-0048', '1971-01-01', 'female', 'purge-${RUN}@example.invalid', 'withdrawn', now() - make_interval(days => 40));" > /dev/null
 purged=0
 for _ in $(seq 1 30); do
-  n="$(psql_q "SELECT count(*) FROM lab_members WHERE member_no = '${PURGE_NO}' AND email IS NULL AND phone IS NULL AND birth_date IS NULL AND full_name_kana IS NULL AND full_name IS NULL AND postal_address IS NULL;")"
+  n="$(psql_q "SELECT count(*) FROM lab_members WHERE member_no = '${PURGE_NO}' AND email IS NULL AND phone IS NULL AND birth_date IS NULL AND full_name_kana IS NULL AND full_name IS NULL AND postal_address IS NULL AND gender IS NULL;")"
   if [[ "$n" == "1" ]]; then purged=1; break; fi
   sleep 1
 done
