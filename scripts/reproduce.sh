@@ -13,7 +13,15 @@ TRIAL_KEY="lab_key_partner_trial_v0"     # 有効期限が切れたキー
 VALID_KEY="lab_key_partner_v2"           # 再発行された正規のキー
 
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+RUN_NO=""
+cleanup() {
+  if [[ -n "$RUN_NO" ]]; then
+    docker compose exec -T db psql -U postgres -d "$DB_NAME" -v ON_ERROR_STOP=1 -c \
+      "DELETE FROM lab_members WHERE member_no = '${RUN_NO}';" >/dev/null 2>&1 || true
+  fi
+  rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
